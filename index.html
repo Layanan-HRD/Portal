@@ -1,30 +1,617 @@
-<!DOCTYPE html>
-<html lang="id">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Portal HRD</title>
-</head>
-<body>
-  <h3>Portal HRD</h3>
-  <button id="btnLoad">Ambil Data</button>
-  <pre id="output">Belum ada data</pre>
+/**
+ * PORTAL KARYAWAN PT LEUWILIANG SEGAR PRAKARSA
+ * Backend Google Apps Script untuk Index.html.
+ * Sheet inti disiapkan otomatis saat Web App pertama dibuka. Jalankan setupPortal() saat siap membuat akun admin login.
+ */
 
-  <script>
-    const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzBlCtKdbjr3Vlypso8rWE-m89j_9_7RFChw1rvF98gXG4G6MpJxsxlznHHkG6ldlFiXQ/exec";
+const PORTAL_CONFIG = {
+  TITLE: 'Portal Karyawan PT Leuwiliang Segar Prakarsa',
+  SPREADSHEET_PROPERTY: 'LSP_PORTAL_SPREADSHEET_ID',
+  SESSION_PREFIX: 'LSP_PORTAL_SESSION_',
+  SESSION_TTL_SECONDS: 1200, // 20 menit; diperpanjang pada aktivitas melalui getSession_()
+  TIMEZONE: 'Asia/Jakarta'
+};
 
-    document.getElementById("btnLoad").addEventListener("click", async () => {
-      const output = document.getElementById("output");
-      output.textContent = "Memuat...";
+// Ubah ke true lagi setelah selesai testing untuk mengaktifkan kembali hash SHA-256.
+const USE_PASSWORD_HASH = false;
 
-      try {
-        const res = await fetch(APPS_SCRIPT_URL, { method: "GET" });
-        const data = await res.json();
-        output.textContent = JSON.stringify(data, null, 2);
-      } catch (err) {
-        output.textContent = "Error: " + err.message;
+function doGet(e) {
+  // Halaman modul HTML yang dibuka dari kartu menu tetap berada di dalam shell SPA melalui iframe.
+  if (e && e.parameter && e.parameter.menuModule) return serveMenuModule_(e.parameter);
+  // Pastikan sheet inti tersedia sebelum UI memanggil endpoint data secara paralel.
+  ensurePortalDatabaseForWeb_();
+  return HtmlService.createTemplateFromFile('Index').evaluate()
+    .setTitle(PORTAL_CONFIG.TITLE)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/** Memasukkan potongan HTML terpisah, misalnya Page_Menu.html, ke Index.html. */
+function include(filename) {
+  return HtmlService.createHtmlOutputFromFile(filename).getContent();
+}
+
+/**
+ * Persiapan autentikasi: jalankan fungsi ini dari editor Apps Script saat login akan diaktifkan.
+ * Membuat/melengkapi header, data contoh untuk sheet yang masih kosong, serta akun admin sementara.
+ * Password sementara hanya dibuat saat sheet Users masih kosong; simpan password dari Execution log.
+ */
+function setupPortal() {
+  const ss = getPortalSpreadsheet_();
+  const schemas = getSheetSchemas_();
+  Object.keys(schemas).forEach(function(name) {
+    const sheet = ss.getSheetByName(name) || ss.insertSheet(name);
+    if (sheet.getLastRow() === 0) {
+      sheet.getRange(1, 1, 1, schemas[name].headers.length).setValues([schemas[name].headers]);
+      styleHeader_(sheet, schemas[name].headers.length);
+    }
+  });
+
+  seedDemoData_(ss);
+  const bootstrap = createBootstrapAdmin_(ss);
+  ss.setSpreadsheetTimeZone(PORTAL_CONFIG.TIMEZONE);
+  const result = {
+    success: true,
+    message: 'Setup Portal Karyawan selesai.',
+    spreadsheetName: ss.getName(),
+    spreadsheetUrl: ss.getUrl(),
+    adminUsername: 'admin',
+    temporaryPassword: bootstrap.password || '(akun admin sudah ada; password tidak dibuat ulang)',
+    passwordCreatedNow: Boolean(bootstrap.password)
+  };
+  Logger.log('=== SETUP PORTAL KARYAWAN ===');
+  Logger.log('Database: ' + ss.getUrl());
+  Logger.log('Username admin: admin');
+  if (bootstrap.password) Logger.log('PASSWORD SEMENTARA ADMIN (simpan sekarang): ' + bootstrap.password);
+  else Logger.log('Akun admin sudah tersedia; password tidak di-reset.');
+  Logger.log('Simpan password sementara dari Execution log, lalu deploy Web App.');
+  return result;
+}
+
+/** Data publik untuk dashboard. Informasi akun dan menu layanan tidak dikirim di endpoint ini. */
+function getPortalData() {
+  // Buat sheet inti yang belum ada secara otomatis; jangan menampilkan error berulang saat portal dibuka.
+  const ss = ensurePortalDatabaseForWeb_();
+  const allowedDepartments = [
+    { name: 'Finance Accounting & Tax', description: 'Akurasi, pelaporan, dan tata kelola keuangan.', icon: '▤', theme: 'blue' },
+    { name: 'Sales', description: 'Membangun kemitraan dan pertumbuhan bersama pelanggan.', icon: '↗', theme: 'red' },
+    { name: 'Warehouse', description: 'Mengelola penyimpanan dan alur barang dengan tertib.', icon: '▣', theme: 'violet' },
+    { name: 'Transport', description: 'Menghubungkan operasional dengan pengiriman yang andal.', icon: '▰', theme: 'orange' }
+  ];
+  const employees = readTable_(ss, 'Employees').filter(function(row) {
+    return isActive_(row.Active) && Boolean(normalizePortalDepartment_(row.Department));
+  }).map(function(row) {
+    const copy = Object.assign({}, row);
+    copy.Department = normalizePortalDepartment_(row.Department);
+    return copy;
+  });
+  const departments = allowedDepartments.map(function(dept) {
+    const members = employees.filter(function(emp) { return emp.Department === dept.name; });
+    return {
+      department: dept.name,
+      description: dept.description,
+      icon: dept.icon,
+      theme: dept.theme,
+      employeeCount: members.length,
+      employees: members.map(function(emp) {
+        return { name: emp.Name || '', position: emp.Position || '', department: emp.Department || '', phone: emp.Phone || '', email: emp.Email || '', photoUrl: emp.PhotoUrl || '' };
+      })
+    };
+  });
+  const eotmTop = readTable_(ss, 'EOTM').slice(0, 3);
+
+  return {
+    success: true,
+    company: PORTAL_CONFIG.TITLE,
+    news: readTable_(ss, 'News').map(function(row, index) { return { data: row, originalIndex: index, order: Number(row.Order) || index + 1 }; }).filter(function(entry) { return isActive_(entry.data.Published); }).sort(function(a, b) { return a.order - b.order || String(b.data.Date || '').localeCompare(String(a.data.Date || '')); }).map(function(entry) { return entry.data; }),
+    // Data departemen mentah tetap disediakan untuk daftar lengkap; dashboard memilih empat kartu sesuai desain.
+    departments: departments,
+    employees: employees.map(function(emp) {
+      return { name: emp.Name || '', department: emp.Department || '', position: emp.Position || '', phone: emp.Phone || '', email: emp.Email || '', photoUrl: emp.PhotoUrl || '' };
+    }),
+    birthdays: buildEmployeeBirthdays_(employees),
+    eotmTop: eotmTop,
+    eotm: eotmTop[0] || null,
+    events: (typeof getUpcomingAgendaItems_ === 'function') ? getUpcomingAgendaItems_() : readTable_(ss, 'Events'),
+    documents: (typeof getPublishedDocumentationItems_ === 'function') ? getPublishedDocumentationItems_() : []
+  };
+}
+
+/** Ulang tahun diturunkan langsung dari Employees.DateOfBirth untuk bulan berjalan. */
+function buildEmployeeBirthdays_(employees) {
+  const now = new Date();
+  const currentMonth = Number(Utilities.formatDate(now, PORTAL_CONFIG.TIMEZONE || 'Asia/Jakarta', 'M'));
+  const currentYear = Number(Utilities.formatDate(now, PORTAL_CONFIG.TIMEZONE || 'Asia/Jakarta', 'yyyy'));
+  return (employees || []).map(function(emp) {
+    const raw = emp.DateOfBirth || emp.BirthDate || emp['Tanggal Lahir'];
+    if (!raw) return null;
+    let date = raw instanceof Date ? raw : new Date(raw);
+    if (isNaN(date.getTime())) return null;
+    const month = Number(Utilities.formatDate(date, PORTAL_CONFIG.TIMEZONE || 'Asia/Jakarta', 'M'));
+    const day = Number(Utilities.formatDate(date, PORTAL_CONFIG.TIMEZONE || 'Asia/Jakarta', 'd'));
+    if (month !== currentMonth) return null;
+    return {
+      Name: emp.Name || '', Department: normalizePortalDepartment_(emp.Department || ''),
+      Position: emp.Position || '', PhotoUrl: emp.PhotoUrl || '',
+      DateOfBirth: Utilities.formatDate(date, PORTAL_CONFIG.TIMEZONE || 'Asia/Jakarta', 'yyyy-MM-dd'),
+      DateLabel: Utilities.formatDate(date, PORTAL_CONFIG.TIMEZONE || 'Asia/Jakarta', 'dd MMM'),
+      Day: day, Month: currentMonth, Year: currentYear
+    };
+  }).filter(Boolean).sort(function(a,b){ return a.Day-b.Day; });
+}
+
+/** Memverifikasi username/password NIK dari Users; menggunakan Employees sebagai fallback migrasi lama. */
+function authenticateUser(username, password) {
+  if (!username || !password) return { success: false, message: 'Masukkan username/NIK dan password.' };
+  // Pastikan kolom keamanan baru tersedia pada database lama tanpa menghapus data yang ada.
+  const ss = getPortalSpreadsheet_();
+  ensureAuthSecurityColumns_(ss);
+  const cleanUsername = String(username).trim().toLowerCase();
+  const usersSheet = ss.getSheetByName('Users');
+  const users = usersSheet ? readTable_(ss, 'Users') : [];
+  let user = users.find(function(row) {
+    return String(row.Username || '').trim().toLowerCase() === cleanUsername;
+  }) || null;
+
+  if (user) {
+    if (!isPasswordMatch_(password, user.PasswordHash) || !isActive_(user.Active)) {
+      return { success: false, message: 'Username/NIK atau password tidak sesuai, atau akun sedang nonaktif.' };
+    }
+  } else {
+    const employee = readTable_(ss, 'Employees').find(function(row) {
+      return String(row.NIK || '').trim().toLowerCase() === cleanUsername &&
+        isPasswordMatch_(password, row.PasswordHash) && isActive_(row.Active);
+    });
+    if (!employee) return { success: false, message: 'Username/NIK atau password tidak sesuai, atau akun sedang nonaktif.' };
+    user = {
+      Username: String(employee.NIK || ''),
+      PasswordHash: String(employee.PasswordHash || ''),
+      Name: String(employee.Name || employee.NIK || ''),
+      Role: String(employee.Role || 'Karyawan'),
+      Department: String(employee.Department || ''),
+      Active: String(employee.Active || 'TRUE'),
+      PhotoUrl: String(employee.PhotoUrl || ''),
+      MustChangePassword: String(employee.MustChangePassword || '')
+    };
+    try {
+      if (typeof ensureEmployeeUsersSheet_ === 'function' && typeof employeeUpsertUser_ === 'function') {
+        const targetUsers = ensureEmployeeUsersSheet_();
+        employeeUpsertUser_(targetUsers, '', {
+          Username: user.Username, PasswordHash: user.PasswordHash, Name: user.Name,
+          Role: user.Role, Department: user.Department, Active: isActive_(user.Active) ? 'TRUE' : 'FALSE',
+          PhotoUrl: user.PhotoUrl, MustChangePassword: user.MustChangePassword || 'TRUE'
+        });
+      }
+    } catch (syncError) {
+      console.warn('Akun karyawan berhasil diverifikasi dari Employees, tetapi sinkronisasi Users tertunda: ' + syncError.message);
+    }
+  }
+
+  const associatedEmployee = readTable_(ss, 'Employees').find(function(row) {
+    return String(row.NIK || '').trim().toLowerCase() === cleanUsername;
+  }) || null;
+  const rawMustChange = String(user.MustChangePassword == null ? '' : user.MustChangePassword).trim().toLowerCase();
+  // Kolom kosong pada akun lama diperlakukan sebagai login pertama agar pengguna mengganti password bawaan.
+  const mustChangePassword = rawMustChange === '' || ['true','1','yes','ya','aktif'].indexOf(rawMustChange) >= 0;
+  const photoUrl = String(user.PhotoUrl || (associatedEmployee && associatedEmployee.PhotoUrl) || '').trim();
+
+  const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+  const session = {
+    username: String(user.Username),
+    name: String(user.Name || user.Username),
+    role: String(user.Role || 'Karyawan'),
+    department: String(user.Department || ''),
+    photoUrl: photoUrl,
+    mustChangePassword: mustChangePassword
+  };
+  CacheService.getScriptCache().put(PORTAL_CONFIG.SESSION_PREFIX + token, JSON.stringify(session), PORTAL_CONFIG.SESSION_TTL_SECONDS);
+  return { success: true, token: token, user: session, expiresInSeconds: PORTAL_CONFIG.SESSION_TTL_SECONDS };
+}
+
+/** Pastikan kolom autentikasi ada tanpa mengambil ScriptLock; fungsi login juga dipanggil saat saveEmployeeRecord masih memegang lock. */
+function ensureAuthSecurityColumns_(ss) {
+  const schemas = {
+    Users: ['Username', 'PasswordHash', 'Name', 'Role', 'Department', 'Active', 'PhotoUrl', 'MustChangePassword'],
+    Employees: ['Name', 'Department', 'Position', 'PhotoUrl', 'Active', 'NIK', 'Phone', 'Email', 'PasswordHash', 'Role', 'MenuLayananAccess', 'MenuGerigiAccess', 'EOTM_Rank', 'CreatedAt', 'UpdatedAt', 'MustChangePassword']
+  };
+  Object.keys(schemas).forEach(function(name) {
+    let sheet = ss.getSheetByName(name);
+    if (!sheet) sheet = ss.insertSheet(name);
+    if (sheet.getLastRow() === 0) {
+      sheet.getRange(1, 1, 1, schemas[name].length).setValues([schemas[name]]);
+      styleHeader_(sheet, schemas[name].length);
+      return;
+    }
+    const headers = sheet.getRange(1, 1, 1, Math.max(1, sheet.getLastColumn())).getDisplayValues()[0].map(function(value) { return String(value || '').trim(); });
+    schemas[name].forEach(function(header) {
+      if (headers.indexOf(header) === -1) {
+        let colIndex = headers.findIndex(function(value) { return !String(value || '').trim(); });
+        if (colIndex < 0) colIndex = sheet.getLastColumn();
+        sheet.getRange(1, colIndex + 1).setValue(header).setBackground('#0b2a58').setFontColor('#ffffff').setFontWeight('bold');
+        headers[colIndex] = header;
       }
     });
-  </script>
-</body>
-</html>
+  });
+}
+
+/** Metadata menu aman ditampilkan sebelum login; halaman tujuan tidak dikirim hingga pengguna masuk. */
+function getPublicServices() {
+  ensurePortalDatabaseForWeb_();
+  return {
+    success: true,
+    services: getPublicMenuItems_(),
+    gearMenus: getPublicGearMenuItems_(),
+    menuSettingsBypass: typeof isEmployeeSetupBypassActive_ === 'function'
+      ? isEmployeeSetupBypassActive_()
+      : (typeof MENU_MASTER_CONFIG !== 'undefined' && MENU_MASTER_CONFIG.BYPASS_LOGIN === true)
+  };
+}
+
+/** Daftar halaman tujuan sesuai role dikirim hanya untuk sesi aktif. */
+function getServices(token) {
+  const session = getSession_(token);
+  if (!session) throw new Error('Sesi login berakhir. Silakan login kembali.');
+  return {
+    success: true,
+    user: session,
+    services: getMenuItemsForPortal_(session),
+    gearMenus: getGearMenuItemsForPortal_(session),
+    moduleUrl: ScriptApp.getService().getUrl() || ''
+  };
+}
+
+function logoutUser(token) {
+  if (token) CacheService.getScriptCache().remove(PORTAL_CONFIG.SESSION_PREFIX + String(token));
+  return { success: true };
+}
+
+/** Mengganti password akun yang sedang login. Password baru minimal 10 karakter. */
+function changePassword(token, currentPassword, newPassword) {
+  // Akun login pertama hanya boleh memakai endpoint ini sampai password diganti.
+  const session = getSession_(token, true);
+  if (!session) return { success: false, message: 'Sesi login berakhir. Silakan login kembali.' };
+  if (!currentPassword || !newPassword || String(newPassword).length < 10) {
+    return { success: false, message: 'Password baru wajib minimal 10 karakter.' };
+  }
+  if (String(currentPassword) === String(newPassword)) {
+    return { success: false, message: 'Password baru harus berbeda dari password lama.' };
+  }
+  const ss = ensurePortalDatabaseForWeb_();
+  const sheet = ss.getSheetByName('Users');
+  if (!sheet || sheet.getLastRow() < 2) return { success: false, message: 'Akun tidak ditemukan.' };
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0].map(String);
+  const usernameCol = headers.indexOf('Username');
+  const passwordCol = headers.indexOf('PasswordHash');
+  const mustChangeCol = headers.indexOf('MustChangePassword');
+  let rowNumber = -1;
+  for (let i = 2; i <= sheet.getLastRow(); i++) {
+    if (String(sheet.getRange(i, usernameCol + 1).getDisplayValue()).trim().toLowerCase() === String(session.username).toLowerCase()) {
+      rowNumber = i; break;
+    }
+  }
+  if (rowNumber < 2 || usernameCol < 0 || passwordCol < 0) return { success: false, message: 'Akun tidak ditemukan atau kolom login belum lengkap.' };
+  if (!isPasswordMatch_(currentPassword, sheet.getRange(rowNumber, passwordCol + 1).getDisplayValue())) {
+    return { success: false, message: 'Password saat ini tidak benar.' };
+  }
+
+  const newHash = hashPassword_(String(newPassword));
+  sheet.getRange(rowNumber, passwordCol + 1).setNumberFormat('@').setValue(newHash);
+  if (mustChangeCol >= 0) sheet.getRange(rowNumber, mustChangeCol + 1).setValue('FALSE');
+  if (headers.indexOf('PhotoUrl') >= 0 && !sheet.getRange(rowNumber, headers.indexOf('PhotoUrl') + 1).getValue()) {
+    const userEmployee = readTable_(ss, 'Employees').find(function(row) { return String(row.NIK || '').trim().toLowerCase() === String(session.username).toLowerCase(); });
+    if (userEmployee && userEmployee.PhotoUrl) sheet.getRange(rowNumber, headers.indexOf('PhotoUrl') + 1).setValue(userEmployee.PhotoUrl);
+  }
+
+  // Password dan flag reset wajib disinkronkan ke Employees agar data tetap konsisten.
+  const employeeSheet = ss.getSheetByName('Employees');
+  if (employeeSheet && employeeSheet.getLastRow() >= 2) {
+    const employeeHeaders = employeeSheet.getRange(1, 1, 1, employeeSheet.getLastColumn()).getDisplayValues()[0].map(String);
+    const nikCol = employeeHeaders.indexOf('NIK');
+    const empHashCol = employeeHeaders.indexOf('PasswordHash');
+    const empMustCol = employeeHeaders.indexOf('MustChangePassword');
+    if (nikCol >= 0) {
+      for (let r = 2; r <= employeeSheet.getLastRow(); r++) {
+        if (String(employeeSheet.getRange(r, nikCol + 1).getDisplayValue()).trim().toLowerCase() === String(session.username).toLowerCase()) {
+          if (empHashCol >= 0) employeeSheet.getRange(r, empHashCol + 1).setNumberFormat('@').setValue(newHash);
+          if (empMustCol >= 0) employeeSheet.getRange(r, empMustCol + 1).setValue('FALSE');
+          if (employeeHeaders.indexOf('PhotoUrl') >= 0 && headers.indexOf('PhotoUrl') >= 0) {
+            const photoCol = employeeHeaders.indexOf('PhotoUrl');
+            const userPhoto = sheet.getRange(rowNumber, headers.indexOf('PhotoUrl') + 1).getValue();
+            if (userPhoto && !employeeSheet.getRange(r, photoCol + 1).getValue()) employeeSheet.getRange(r, photoCol + 1).setValue(userPhoto);
+          }
+          break;
+        }
+      }
+    }
+  }
+  // Setelah perubahan password, invalidasi sesi agar pengguna login lagi dengan password baru.
+  CacheService.getScriptCache().remove(PORTAL_CONFIG.SESSION_PREFIX + String(token));
+  return { success: true, message: 'Password berhasil diperbarui. Silakan login kembali menggunakan password baru.' };
+}
+
+/** Memperpanjang sesi hanya saat pengguna masih aktif. */
+function touchSession(token) {
+  const session = getSession_(token);
+  if (!session) return { success: false, message: 'Sesi telah berakhir.' };
+  return { success: true, expiresInSeconds: PORTAL_CONFIG.SESSION_TTL_SECONDS };
+}
+
+// ------------------------- PRIVATE HELPERS -------------------------
+
+/**
+ * Mengambil logo resmi langsung dari file Drive yang diberikan pemilik portal.
+ * Fallback URL publik tetap dipasang di sisi browser jika file tidak dapat diakses.
+ */
+function getCompanyLogoDataUrl() {
+  const logoFileId = '1_pvvxPwji9nX30fHmNOyXOhINF6Epbnf';
+  try {
+    const blob = DriveApp.getFileById(logoFileId).getBlob();
+    const mimeType = String(blob.getContentType() || 'image/png');
+    if (!/^image\//i.test(mimeType)) return { success: false, message: 'File logo bukan gambar.' };
+    const dataUrl = 'data:' + mimeType + ';base64,' + Utilities.base64Encode(blob.getBytes());
+    return { success: true, dataUrl: dataUrl, mimeType: mimeType };
+  } catch (error) {
+    return { success: false, message: 'Logo Drive belum dapat diakses. Pastikan akun deployment memiliki akses ke file logo.' };
+  }
+}
+
+/** Jalankan manual satu kali jika Apps Script meminta izin Google Drive untuk membaca logo. */
+function authorizeCompanyLogo() {
+  const result = getCompanyLogoDataUrl();
+  if (!result.success) throw new Error(result.message || 'Logo tidak dapat diakses.');
+  Logger.log('Logo resmi berhasil diakses dan siap digunakan.');
+  return { success: true, message: 'Akses logo resmi berhasil.' };
+}
+
+/**
+ * Menyiapkan sheet/header yang belum tersedia.
+ * Jika database hanya berisi MenuMaster (misalnya modul Setting Menu dipakai lebih dulu),
+ * tabel inti dibuat agar dashboard tidak lagi memunculkan error setup berulang.
+ */
+function ensurePortalDatabaseForWeb_() {
+  const ss = getPortalSpreadsheet_();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const schemas = getSheetSchemas_();
+    const coreNames = ['News', 'Departments', 'Employees', 'Birthdays', 'EOTM', 'Events', 'Documents', 'Services'];
+    const hadCoreSchema = coreNames.some(function(name) {
+      const current = ss.getSheetByName(name);
+      return Boolean(current && current.getLastRow() > 0);
+    });
+
+    Object.keys(schemas).forEach(function(name) {
+      let sheet = ss.getSheetByName(name);
+      if (!sheet) sheet = ss.insertSheet(name);
+      if (sheet.getLastRow() === 0) {
+        sheet.getRange(1, 1, 1, schemas[name].headers.length).setValues([schemas[name].headers]);
+        styleHeader_(sheet, schemas[name].headers.length);
+      } else {
+        // Migrasi skema bersifat additive: kolom baru ditambahkan di paling kanan, data lama tidak ditimpa.
+        const currentHeaders = sheet.getRange(1, 1, 1, Math.max(1, sheet.getLastColumn())).getDisplayValues()[0].map(function(value) { return String(value || '').trim(); });
+        schemas[name].headers.forEach(function(header) {
+          if (currentHeaders.indexOf(header) === -1) {
+            // Pakai kolom header kosong lebih dulu agar data di kolom ekstra yang sudah terlanjur ada tetap sejajar.
+            let colIndex = currentHeaders.findIndex(function(value) { return !String(value || '').trim(); });
+            if (colIndex < 0) colIndex = sheet.getLastColumn();
+            sheet.getRange(1, colIndex + 1).setValue(header).setBackground('#0b2a58').setFontColor('#ffffff').setFontWeight('bold');
+            currentHeaders[colIndex] = header;
+          }
+        });
+      }
+    });
+
+    // Seed hanya untuk database yang belum memiliki satu pun sheet inti; data aktif yang sudah ada tidak ditimpa.
+    if (!hadCoreSchema) seedDemoData_(ss);
+    ss.setSpreadsheetTimeZone(PORTAL_CONFIG.TIMEZONE);
+  } finally {
+    lock.releaseLock();
+  }
+  return ss;
+}
+
+function getPortalSpreadsheet_() {
+  const properties = PropertiesService.getScriptProperties();
+  const savedId = properties.getProperty(PORTAL_CONFIG.SPREADSHEET_PROPERTY);
+  if (savedId) {
+    try { return SpreadsheetApp.openById(savedId); } catch (err) {
+      properties.deleteProperty(PORTAL_CONFIG.SPREADSHEET_PROPERTY);
+    }
+  }
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (active) {
+    properties.setProperty(PORTAL_CONFIG.SPREADSHEET_PROPERTY, active.getId());
+    return active;
+  }
+  const created = SpreadsheetApp.create('Database Portal Karyawan - PT Leuwiliang Segar Prakarsa');
+  created.setSpreadsheetTimeZone(PORTAL_CONFIG.TIMEZONE);
+  properties.setProperty(PORTAL_CONFIG.SPREADSHEET_PROPERTY, created.getId());
+  return created;
+}
+
+function getSheetSchemas_() {
+  return {
+    News: { headers: ['ID', 'Date', 'Category', 'Title', 'Description', 'Image', 'Published', 'Order', 'Link', 'CreatedAt', 'UpdatedAt'] },
+    Departments: { headers: ['Department', 'Description', 'Icon', 'Theme'] },
+    Employees: { headers: ['Name', 'Department', 'Position', 'PhotoUrl', 'Active', 'NIK', 'Phone', 'Email', 'PasswordHash', 'Role', 'MenuLayananAccess', 'MenuGerigiAccess', 'EOTM_Rank', 'CreatedAt', 'UpdatedAt', 'MustChangePassword'] },
+    Birthdays: { headers: ['Name', 'Department', 'DateLabel', 'PhotoUrl'] },
+    EOTM: { headers: ['Name', 'Department', 'Position', 'Month', 'Year', 'Quote', 'PhotoUrl'] },
+    Events: { headers: ['Date', 'Type', 'Title', 'Description', 'Location'] },
+    Documents: { headers: ['Title', 'Category', 'Date', 'Image', 'Description', 'ID', 'FolderUrl', 'FolderId', 'Published', 'Order', 'CreatedAt', 'UpdatedAt'] },
+    Services: { headers: ['Title', 'Category', 'Description', 'Icon', 'Color', 'URL', 'Active'] },
+    MenuMaster: { headers: ['ID_Menu', 'Nama_Menu', 'Icon', 'Page_HTML_Karyawan', 'Page_HTML_Admin', 'Aktif', 'Urutan', 'Dibuat_Pada', 'Diubah_Pada', 'Jenis_Menu'] },
+    Users: { headers: ['Username', 'PasswordHash', 'Name', 'Role', 'Department', 'Active', 'PhotoUrl', 'MustChangePassword'] }
+  };
+}
+
+function seedDemoData_(ss) {
+  const now = new Date();
+  const monthName = Utilities.formatDate(now, PORTAL_CONFIG.TIMEZONE, 'MMMM');
+  const year = Utilities.formatDate(now, PORTAL_CONFIG.TIMEZONE, 'yyyy');
+  const addDays = function(days) {
+    const d = new Date(now.getTime());
+    d.setDate(d.getDate() + days);
+    return Utilities.formatDate(d, PORTAL_CONFIG.TIMEZONE, 'yyyy-MM-dd');
+  };
+  const stockPhotos = {
+    office: 'https://images.unsplash.com/photo-1497366754035-f200968a6e72?auto=format&fit=crop&w=1400&q=85',
+    team: 'https://images.unsplash.com/photo-1521737711867-e3b97375f902?auto=format&fit=crop&w=1400&q=85',
+    warehouse: 'https://images.unsplash.com/photo-1586528116311-ad8dd3c8310d?auto=format&fit=crop&w=1200&q=85',
+    transport: 'https://images.unsplash.com/photo-1519003722824-194d4455a60c?auto=format&fit=crop&w=1200&q=85',
+    finance: 'https://images.unsplash.com/photo-1554224155-6726b3ff858f?auto=format&fit=crop&w=1200&q=85',
+    birthday: 'https://images.unsplash.com/photo-1464349095431-e9a21285b5f3?auto=format&fit=crop&w=1000&q=85',
+    event: 'https://images.unsplash.com/photo-1511795409834-ef04bbd61622?auto=format&fit=crop&w=1200&q=85',
+    docs: 'https://images.unsplash.com/photo-1524758631624-e2822e304c36?auto=format&fit=crop&w=1200&q=85'
+  };
+
+  const seeds = {
+    News: [
+      ['NEWS-001', addDays(-1), 'KABAR PERUSAHAAN', 'Bersama Melangkah, Membangun Masa Depan', 'Kolaborasi, keselamatan, dan kualitas menjadi energi kita untuk tumbuh lebih baik setiap hari.', stockPhotos.office, 'TRUE'],
+      ['NEWS-002', addDays(-4), 'KEGIATAN KARYAWAN', 'Satu Tim, Satu Tujuan', 'Cerita kebersamaan dan semangat seluruh tim PT Leuwiliang Segar Prakarsa.', stockPhotos.team, 'TRUE'],
+      ['NEWS-003', addDays(-8), 'OPERASIONAL', 'Budaya Kerja Aman dan Profesional', 'Mari menjaga standar kerja, saling mendukung, dan memberikan pelayanan terbaik.', stockPhotos.warehouse, 'TRUE']
+    ],
+    Departments: [
+      ['Accounting Finance & Tax', 'Menjaga akurasi, transparansi, dan tata kelola keuangan.', '▤', 'blue'],
+      ['Sales', 'Membangun kemitraan dan pertumbuhan bersama pelanggan.', '↗', 'red'],
+      ['Warehouse', 'Mengelola penyimpanan dan alur barang dengan tertib.', '▣', 'violet'],
+      ['Transport', 'Menghubungkan operasional dengan pengiriman yang andal.', '▰', 'orange'],
+      ['HR & GA', 'Mendukung pengalaman, pengembangan, dan fasilitas karyawan.', '✦', 'teal'],
+      ['Quality Control', 'Menjaga mutu dan konsistensi di setiap proses.', '✓', 'indigo']
+    ],
+    Employees: [
+      ['Andi Pratama', 'Accounting Finance & Tax', 'Staff Finance', '', 'TRUE'],
+      ['Siti Nurhaliza', 'Accounting Finance & Tax', 'Tax Officer', '', 'TRUE'],
+      ['Dodi Setiawan', 'Sales', 'Sales Executive', '', 'TRUE'],
+      ['Rina Wijaya', 'Sales', 'Sales Coordinator', '', 'TRUE'],
+      ['Budi Santoso', 'Warehouse', 'Warehouse Operator', '', 'TRUE'],
+      ['Agus Saputra', 'Warehouse', 'Inventory Staff', '', 'TRUE'],
+      ['Fajar Hidayat', 'Transport', 'Driver Coordinator', '', 'TRUE'],
+      ['Maya Lestari', 'HR & GA', 'HR Officer', '', 'TRUE'],
+      ['Rizky Firmansyah', 'Quality Control', 'QC Staff', '', 'TRUE'],
+      ['Nadia Putri', 'Sales', 'Sales Admin', '', 'TRUE'],
+      ['Yusuf Maulana', 'Transport', 'Transport Staff', '', 'TRUE'],
+      ['Dewi Anggraini', 'Accounting Finance & Tax', 'Accounting Staff', '', 'TRUE']
+    ],
+    Birthdays: [
+      ['Andi Pratama', 'Accounting Finance & Tax', '04 Okt', ''],
+      ['Siti Nurhaliza', 'Accounting Finance & Tax', '09 Okt', ''],
+      ['Budi Santoso', 'Warehouse', '16 Okt', ''],
+      ['Rina Wijaya', 'Sales', '24 Okt', '']
+    ],
+    EOTM: [
+      ['Dodi Setiawan', 'Sales', 'Sales Executive', monthName, year, 'Terima kasih atas dedikasi, energi positif, dan kerja sama yang menginspirasi tim.', ''],
+      ['Siti Nurhaliza', 'Finance Accounting & Tax', 'Tax Officer', monthName, year, 'Teliti, konsisten, dan menjadi rekan kerja yang dapat diandalkan.', ''],
+      ['Budi Santoso', 'Warehouse', 'Warehouse Operator', monthName, year, 'Menjaga operasional tetap rapi, aman, dan tepat waktu.', '']
+    ],
+    Events: [
+      [addDays(2), 'AGENDA', 'Rapat Koordinasi Divisi', 'Penyelarasan prioritas dan target kerja antar divisi.', 'Ruang Meeting'],
+      [addDays(6), 'AGENDA', 'Pelatihan Safety & Quality', 'Penguatan budaya kerja aman dan standar kualitas.', 'Aula LSP'],
+      [addDays(12), 'LIBUR', 'Hari Libur Perusahaan', 'Silakan konfirmasi jadwal operasional dengan atasan masing-masing.', 'Seluruh lokasi'],
+      [addDays(17), 'AGENDA', 'Family Gathering', 'Momen kebersamaan untuk mempererat hubungan seluruh keluarga besar LSP.', 'Lokasi akan diinformasikan']
+    ],
+    Documents: [],
+    Services: [
+      ['Pengajuan Cuti', 'HR & Employee', 'Ajukan cuti dan pantau status permohonan.', '◷', 'blue', '', 'TRUE'],
+      ['Slip Gaji', 'HR & Employee', 'Akses informasi slip gaji secara praktis.', '▤', 'violet', '', 'TRUE'],
+      ['Surat Keterangan Kerja', 'HR & Employee', 'Ajukan surat keterangan untuk kebutuhan administrasi.', '✉', 'teal', '', 'TRUE'],
+      ['Permintaan IT', 'Support', 'Laporkan kendala perangkat atau akses sistem.', '⌘', 'indigo', '', 'TRUE'],
+      ['Permintaan Kendaraan', 'Operasional', 'Ajukan dukungan kendaraan untuk keperluan kerja.', '▰', 'orange', '', 'TRUE'],
+      ['Training & Development', 'Pengembangan', 'Lihat informasi pelatihan dan pengembangan karyawan.', '✦', 'red', '', 'TRUE']
+    ]
+  };
+
+  Object.keys(seeds).forEach(function(name) {
+    const sheet = ss.getSheetByName(name);
+    if (sheet && sheet.getLastRow() <= 1 && seeds[name].length) {
+      sheet.getRange(2, 1, seeds[name].length, seeds[name][0].length).setValues(seeds[name]);
+      sheet.setFrozenRows(1);
+      sheet.autoResizeColumns(1, Math.min(seeds[name][0].length, 6));
+    }
+  });
+}
+
+function createBootstrapAdmin_(ss) {
+  ensureAuthSecurityColumns_(ss);
+  const sheet = ss.getSheetByName('Users');
+  if (!sheet) throw new Error('Sheet Users tidak ditemukan. Jalankan setupPortal() lagi.');
+  const users = readTable_(ss, 'Users');
+  const adminExists = users.some(function(user) { return String(user.Username || '').trim().toLowerCase() === 'admin'; });
+  if (adminExists) return { password: null };
+  // Data karyawan boleh dibuat sebelum autentikasi diaktifkan; tetap buat akun admin jika belum ada.
+  const password = 'Lsp-' + Utilities.getUuid().replace(/-/g, '').substring(0, 10) + '!';
+  sheet.appendRow(['admin', hashPassword_(password), 'Administrator Portal', 'Admin', 'HR & GA', 'TRUE', '', 'TRUE']);
+  return { password: password };
+}
+
+function normalizePortalDepartment_(value) {
+  const normalized = String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+  if (normalized === 'finance accounting tax' || normalized === 'accounting finance tax' || normalized === 'finance accounting and tax' || normalized === 'accounting finance and tax') return 'Finance Accounting & Tax';
+  if (normalized === 'sales') return 'Sales';
+  if (normalized === 'warehouse' || normalized === 'gudang') return 'Warehouse';
+  if (normalized === 'transport' || normalized === 'transportasi') return 'Transport';
+  return '';
+}
+
+function readTable_(ss, sheetName) {
+  const sheet = ss.getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  const values = sheet.getDataRange().getDisplayValues();
+  const headers = values[0].map(function(header) { return String(header).trim(); });
+  return values.slice(1).filter(function(row) {
+    return row.some(function(value) { return value !== ''; });
+  }).map(function(row) {
+    const obj = {};
+    headers.forEach(function(header, index) { obj[header] = row[index] == null ? '' : String(row[index]).trim(); });
+    return obj;
+  });
+}
+
+function getSession_(token, allowMustChangePassword) {
+  if (!token) return null;
+  const cache = CacheService.getScriptCache();
+  const cacheKey = PORTAL_CONFIG.SESSION_PREFIX + String(token);
+  const raw = cache.get(cacheKey);
+  if (!raw) return null;
+  try {
+    const session = JSON.parse(raw);
+    // Saat reset password wajib, hanya changePassword(token,...), yang memanggil getSession_(token,true), dibolehkan.
+    if (session.mustChangePassword && allowMustChangePassword !== true) return null;
+    // Cache TTL bersifat sliding; timer browser mengakhiri sesi setelah 20 menit tanpa aktivitas.
+    cache.put(cacheKey, JSON.stringify(session), PORTAL_CONFIG.SESSION_TTL_SECONDS);
+    return session;
+  } catch (err) { return null; }
+}
+
+function sha256Base64_(password) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(password == null ? '' : password), Utilities.Charset.UTF_8);
+  return Utilities.base64Encode(bytes);
+}
+
+function hashPassword_(password) {
+  const plain = String(password == null ? '' : password);
+  if (!USE_PASSWORD_HASH) return plain;
+  return sha256Base64_(plain);
+}
+
+function isPasswordMatch_(inputPassword, storedPassword) {
+  const input = String(inputPassword == null ? '' : inputPassword);
+  const stored = String(storedPassword == null ? '' : storedPassword).trim();
+  if (!stored) return false;
+  if (!USE_PASSWORD_HASH) {
+    // Terima teks biasa maupun hash SHA-256 lama agar akun existing tetap bisa login.
+    return input === stored || sha256Base64_(input) === stored;
+  }
+  return sha256Base64_(input) === stored;
+}
+
+function isActive_(value) {
+  const text = String(value == null ? '' : value).trim().toLowerCase();
+  return ['true', '1', 'yes', 'aktif', 'ya', 'tayang', 'published'].indexOf(text) >= 0;
+}
+
+function styleHeader_(sheet, columnCount) {
+  sheet.getRange(1, 1, 1, columnCount)
+    .setBackground('#0b2a58')
+    .setFontColor('#ffffff')
+    .setFontWeight('bold');
+  sheet.setFrozenRows(1);
+}
