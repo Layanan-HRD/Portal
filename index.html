@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Portal HRD</title>
+</head>
+<body>
+  <h3>Portal HRD</h3>
+  <button id="btnLoad">Ambil Data</button>
+  <pre id="output">Belum ada data</pre>
+
+  <script>
+    const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzBlCtKdbjr3Vlypso8rWE-m89j_9_7RFChw1rvF98gXG4G6MpJxsxlznHHkG6ldlFiXQ/exec";
+
+    document.getElementById("btnLoad").addEventListener("click", async () => {
+      const output = document.getElementById("output");
+      output.textContent = "Memuat...";
+
+      try {
+        const res = await fetch(APPS_SCRIPT_URL, { method: "GET" });
+        const data = await res.json();
+        output.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        output.textContent = "Error: " + err.message;
+      }
+    });
+  </script>
+</body>
+</html>
